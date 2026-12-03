@@ -232,17 +232,33 @@ function originOf(url: string): string {
     return isKvRecordUrl(url) ? `${origin}#kv-record` : origin;
 }
 
+/** A dataset push URL (`.../datasets/<id>/items`). */
+export function isDatasetPushUrl(url: string): boolean {
+    let path = url;
+    try { path = new URL(url).pathname; } catch { /* a path already */ }
+    path = path.replace(/\/+$/, '');
+    return path.includes('/datasets/') && path.endsWith('/items');
+}
+
+/** Routes whose keyed answers report de-duplication (dataset pushes, KV records). */
+function reportsKeyDedupe(url: string): boolean {
+    return isKvRecordUrl(url) || isDatasetPushUrl(url);
+}
+
 /**
  * Whether the API at `url` (any URL of it; default: the last one seen) de-duplicates keyed writes.
- * Record PUTs count as de-duplicated until a keyed record PUT was stored without the support
- * header: re-applying the same body to the same record leaves the same record, so the worst
- * case on an API that ignores the key is one extra counted write, while not re-sending fails the run.
+ * Record PUTs and dataset pushes count as de-duplicated until a keyed write of that kind was
+ * stored without the support header. Record PUTs: re-applying the same body to the same record
+ * leaves the same record. Dataset pushes: the API has de-duplicated keyed pushes since 2026-10,
+ * and a push whose answer was lost and is NOT re-sent with its key comes back to the actor as an
+ * error, whose own retry then sends the rows again under a new key, which stored them twice
+ * (prod 2026-12-02, Cloudflare reroute: duplicate rows, double charges).
  */
 export function apiDedupesKeyedWrites(url?: string): boolean {
     if (keyedWritesDedupedOverride !== undefined) return keyedWritesDedupedOverride;
     if (url !== undefined) {
         const learned = keyedWritesDeduped.get(originOf(url));
-        if (learned === undefined && isKvRecordUrl(url)) return true;
+        if (learned === undefined && reportsKeyDedupe(url)) return true;
         return learned === true;
     }
     return [...keyedWritesDeduped.values()].pop() === true;
@@ -255,6 +271,8 @@ export function _resetKeyedWriteSupport(value?: boolean): void {
 }
 
 function noteKeyedAnswer(url: string, response: Response): void {
+    // Only routes that report de-duplication teach anything (another keyed write never sends the header).
+    if (!reportsKeyDedupe(url)) return;
     const origin = originOf(url);
     if (response.headers.has(IDEMPOTENCY_SUPPORT_HEADER)) {
         keyedWritesDeduped.delete(origin);
@@ -355,6 +373,11 @@ export interface RetryingFetchOptions {
     idempotent: boolean;
     /** Per-attempt timeout. */
     timeoutMs: number;
+    /**
+     * Per-attempt timeouts by attempt instead of `timeoutMs` (see {@link attemptTimeoutMs}):
+     * set by the storage clients when the caller gave no timeout of its own.
+     */
+    adaptiveTimeout?: boolean;
     /** Retry timeouts (idempotent calls only; a timed-out write may have been applied). */
     retryTimeouts?: boolean;
     /** Total time budget for retries; defaults to {@link apiRetryWindowMs}. */
@@ -368,6 +391,22 @@ export interface RetryingFetchOptions {
      * the original answer instead of applying it again.
      */
     idempotencyKey?: string;
+}
+
+/**
+ * Per-attempt timeouts. While Cloudflare served our traffic from distant colos
+ * (2026-12-02, 5-15 min each hour) single API calls took 1-40 s, independently
+ * of each other. A call that is safe to re-send gets a wait that grows with each
+ * attempt, so a slow but progressing call still completes; a call that must not
+ * be re-sent gets one long wait, since its timeout is final. (fetch's connect
+ * timeout stays undici's 10 s; a connect failure is re-sent for any method.)
+ */
+export const RESENDABLE_TIMEOUTS_MS = [30_000, 45_000, 60_000] as const;
+export const FINAL_TIMEOUT_MS = 60_000;
+
+export function attemptTimeoutMs(attempt: number, resendable: boolean): number {
+    if (!resendable) return FINAL_TIMEOUT_MS;
+    return RESENDABLE_TIMEOUTS_MS[Math.min(attempt, RESENDABLE_TIMEOUTS_MS.length - 1)];
 }
 
 export interface RetryingFetchInit {
@@ -397,7 +436,8 @@ export async function fetchWithRetries<R>(
     options: RetryingFetchOptions,
     decode: (response: Response) => Promise<R>,
 ): Promise<R> {
-    const { timeoutMs, label, idempotencyKey } = options;
+    const { label, idempotencyKey } = options;
+    let timeoutMs = options.timeoutMs;
     const headers = idempotencyKey ? { ...init.headers, 'Idempotency-Key': idempotencyKey } : init.headers;
     // Re-sending is safe for idempotent calls, and for keyed writes once the
     // API showed it de-duplicates them (learned from any keyed answer).
@@ -424,6 +464,7 @@ export async function fetchWithRetries<R>(
 
     for (;;) {
         await sharedRateLimiter.waitForSlot();
+        if (options.adaptiveTimeout) timeoutMs = attemptTimeoutMs(attempt, safeToResend());
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
         try {
@@ -634,6 +675,7 @@ export abstract class BaseApiClient {
             {
                 idempotent: options?.idempotent ?? IDEMPOTENT_METHODS.has(method.toUpperCase()),
                 timeoutMs,
+                adaptiveTimeout: !options?.timeoutSecs,
                 retryTimeouts: options?.doNotRetryTimeouts !== true,
                 label: `${method} ${path}`,
                 idempotencyKey: options?.idempotencyKey,
@@ -1070,7 +1112,10 @@ export class ApiRequestQueueClient extends BaseApiClient implements RequestQueue
 
     async addRequest(request: RequestSchema, options?: RequestOptions): Promise<QueueOperationInfo> {
         const query = buildRqQueryParams(this.clientKey, { forefront: options?.forefront });
-        return this.request<QueueOperationInfo>('POST', `/request-queues/${this.id}/requests${query}`, request);
+        // Safe to re-send after a lost answer: the API stores a request once per id (derived
+        // from its uniqueKey, the same on every attempt) and answers a repeat with
+        // wasAlreadyPresent, atomically (server routes/req-queues.ts ADD_REQUEST_LUA).
+        return this.request<QueueOperationInfo>('POST', `/request-queues/${this.id}/requests${query}`, request, undefined, { idempotent: true });
     }
 
     async batchAddRequests(requests: RequestSchema[], options?: RequestOptions): Promise<BatchAddRequestsResult> {
@@ -1082,10 +1127,13 @@ export class ApiRequestQueueClient extends BaseApiClient implements RequestQueue
             const chunk = requests.slice(i, i + BATCH_SIZE);
             try {
                 const query = buildRqQueryParams(this.clientKey, { forefront: options?.forefront });
+                // Re-sendable like a single add: each request is stored once per id.
                 const result = await this.request<BatchAddRequestsResult>(
                     'POST',
                     `/request-queues/${this.id}/requests/batch${query}`,
                     chunk,
+                    undefined,
+                    { idempotent: true },
                 );
                 processedRequests.push(...result.processedRequests);
                 unprocessedRequests.push(...result.unprocessedRequests);

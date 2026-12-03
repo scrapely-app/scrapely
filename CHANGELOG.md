@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.49] - 2026-12-02
+
+- **A dataset push whose answer was lost is sent again with its key, also the first push of a run.** Pushes carry an `Idempotency-Key` and the API stores a re-sent push once, but the SDK re-sent one only after an earlier keyed push of the run had shown that the API de-duplicates. The first push of a run that timed out or lost its connection was therefore thrown to the Actor, whose own retry sent the rows again under a new key: stored twice and charged twice (prod 2026-12-02, while Cloudflare routed our traffic through distant locations). The SDK now presumes de-duplication for dataset pushes, as it already did for key-value record writes, until a keyed push is stored without the API's `X-Scrapely-Idempotency` header (an API without the feature). Only dataset-push and record answers teach it anything.
+- **Request-queue adds are sent again after a lost answer.** The API stores a request once per id (derived from its `uniqueKey`) and answers a repeat with `wasAlreadyPresent`, so `addRequest` and `batchAddRequests` calls that timed out after sending are now retried.
+- **Per-attempt timeouts.** A storage call that is safe to send again gets 30 s on its first attempt, then 45 and 60 s; one that must not be sent again gets 60 s (was 30 s), since its timeout is final. Calls with their own `timeoutSecs` keep it.
+
 ## [1.2.47] - 2026-11-25
 
 - **A resumed run's rows without `id` are not charged again either.** When a resurrected or rebooted run's saved rows have no `id` and the Actor named no key (`Actor.setResultKey`), the SDK now tells them apart by the saved rows' own id fields: the fields whose name ends in `Id` or `_id` (`reviewId`, `place_id`) and that differ in every saved row, together. A charged row whose values of those fields were already saved is not saved or charged again. Before, such rows were all saved and charged a second time (a resurrected Google Maps reviews run: 3,720 of its 3,787 reviews). Nothing changes when no such field identifies every saved row, when the Actor named its key, or in a run that was not resumed.
