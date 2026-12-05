@@ -180,6 +180,14 @@ function isApiStorageClientError(err: unknown): err is ApiStorageClientError {
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'DELETE', 'OPTIONS']);
 // HAProxy's own 503 page: no backend was available, so nothing was forwarded.
 const NO_BACKEND_MARKER = 'No server is available to handle this request';
+/**
+ * Error types of a 503 that the API sends before it applies anything, so any
+ * method may be sent again: the rate limiter refused the request (before the
+ * handler), another request held the storage name (nothing changed), or the
+ * account's schema-validation slots were all in use (the push or record is
+ * refused before its Idempotency-Key is read or anything is stored).
+ */
+const NOT_APPLIED_503_TYPES = new Set(['rate-limit-unavailable', 'storage-name-busy', 'schema-validation-busy']);
 const CONNECT_FAILURE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 
 /**
@@ -188,8 +196,10 @@ const CONNECT_FAILURE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN',
  * methods: also 500/502/503/504. Others (dataset push, KV PUT, named storage
  * create) only on a 503 that certainly was not processed: the rate limiter
  * refused it ("rate-limit-unavailable", before the handler), another request
- * held the storage name ("storage-name-busy", nothing changed), or HAProxy had
- * no backend (its own page, nothing forwarded). Any other 503 may mean
+ * held the storage name ("storage-name-busy", nothing changed), the account's
+ * schema-validation slots were all in use ("schema-validation-busy", refused
+ * before anything is stored), or HAProxy had no backend (its own page, nothing
+ * forwarded). Any other 503 may mean
  * "outcome unknown" (e.g. a direct dataset write whose commit was not
  * confirmed), and re-sending could store the items twice.
  */
@@ -197,8 +207,7 @@ export function isRetryableResponse(status: number, idempotent: boolean, errorTy
     if (status === 429) return true;
     if (idempotent) return status === 500 || status === 502 || status === 503 || status === 504;
     if (status !== 503) return false;
-    return errorType === 'rate-limit-unavailable'
-        || errorType === 'storage-name-busy'
+    return (errorType !== undefined && NOT_APPLIED_503_TYPES.has(errorType))
         || (bodyText ?? '').includes(NO_BACKEND_MARKER);
 }
 
@@ -421,6 +430,8 @@ export interface RetryingFetchInit {
  * default) runs out:
  * - 429 (run API rate limit, dataset backpressure): always; nothing was applied.
  * - 503 from the limiter or HAProxy: always; nothing was forwarded.
+ * - 503 storage-name-busy / schema-validation-busy: always; the API refused
+ *   the request before applying anything.
  * - 500/502/503/504, timeouts and dropped connections: idempotent calls, and
  *   writes with an Idempotency-Key once the API is known to de-duplicate them.
  * - Refused/unresolvable connections: always; the request never left.

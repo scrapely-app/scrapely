@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.50] - 2026-12-05
+
+- **A dataset push or record write refused with `503 schema-validation-busy` is sent again.** The API answers it when every schema-validation slot of the account is in use (many parallel runs writing to datasets or stores with a schema), with `Retry-After: 1`, before it reads the push's `Idempotency-Key` or stores anything. The SDK re-sent it only while it presumed the API de-duplicates keyed pushes, so after a keyed push had been stored without the `X-Scrapely-Idempotency` header (and for writes without a key) the error was thrown to the Actor and the run could fail. Such a `503` is now retried like the rate limiter's own `503`: exponential backoff with jitter, never sooner than `Retry-After`, within the same retry window (5 minutes, `SCRAPELY_API_RETRY_WINDOW_SECS`). It is recognised by its error type, not its message. A push that still fails after the window certainly stored nothing, so its charge is voided as before.
+
 ## [1.2.49] - 2026-12-02
 
 - **A dataset push whose answer was lost is sent again with its key, also the first push of a run.** Pushes carry an `Idempotency-Key` and the API stores a re-sent push once, but the SDK re-sent one only after an earlier keyed push of the run had shown that the API de-duplicates. The first push of a run that timed out or lost its connection was therefore thrown to the Actor, whose own retry sent the rows again under a new key: stored twice and charged twice (prod 2026-12-02, while Cloudflare routed our traffic through distant locations). The SDK now presumes de-duplication for dataset pushes, as it already did for key-value record writes, until a keyed push is stored without the API's `X-Scrapely-Idempotency` header (an API without the feature). Only dataset-push and record answers teach it anything.
