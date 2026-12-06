@@ -10,6 +10,7 @@ import type {
     ProlongRequestLockOptions, ProlongRequestLockResult, DeleteRequestLockOptions,
     PaginatedList, Dictionary, StorageClient, RequestQueueOptions,
 } from '@crawlee/types';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 
@@ -373,6 +374,63 @@ function describeFetchError(err: unknown): string {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Actor shutdown (SIGTERM/SIGINT). A push that was already charged
+ * (`pushDataAndCharge` runs it inside {@link shutdownInterruptible}) must not
+ * keep retrying into the hard exit: its charge would stand for rows that were
+ * never stored. Once shutdown is signalled it stops retrying, and an attempt
+ * still in flight after `shutdownTiming.pushGraceMs` is given up, so the push
+ * fails and its charge is voided while the platform still accepts the void (a
+ * forced run end settles the run only after its container stopped).
+ */
+export const shutdownTiming = { pushGraceMs: 2_000 };
+/** @internal Set around a charged push. */
+export const shutdownInterruptible = new AsyncLocalStorage<boolean>();
+const shutdownState = { signalled: false, listeners: new Set<() => void>() };
+
+/** A charged push given up because the Actor is shutting down. */
+export class ShutdownInterruptedError extends Error {
+    constructor(message = 'Push given up: the Actor is shutting down (its charge is voided)') {
+        super(message);
+        this.name = 'ShutdownInterruptedError';
+    }
+}
+
+/** @internal The Actor got a stop signal: charged pushes stop retrying. */
+export function signalShutdown(): void {
+    if (shutdownState.signalled) return;
+    shutdownState.signalled = true;
+    const listeners = [...shutdownState.listeners];
+    shutdownState.listeners.clear();
+    for (const fn of listeners) fn();
+}
+
+/** @internal A new Actor lifecycle: no shutdown pending. */
+export function resetShutdown(): void {
+    shutdownState.signalled = false;
+    shutdownState.listeners.clear();
+}
+
+/** Calls `fn` on shutdown (at once if already signalled); returns the unsubscribe. */
+function onShutdown(fn: () => void): () => void {
+    if (shutdownState.signalled) {
+        fn();
+        return () => undefined;
+    }
+    shutdownState.listeners.add(fn);
+    return () => { shutdownState.listeners.delete(fn); };
+}
+
+/** Sleeps `ms`; false (at once) when shutdown is or gets signalled. */
+function sleepUnlessShutdown(ms: number): Promise<boolean> {
+    if (shutdownState.signalled) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+        let off = () => undefined as void;
+        const timer = setTimeout(() => { off(); resolve(true); }, ms);
+        off = onShutdown(() => { clearTimeout(timer); resolve(false); });
+    });
+}
+
 // Shared by every API call of this process (storage clients, status message,
 // metamorph, reboot), so throttling seen on one slows the others too.
 const sharedRateLimiter = new AdaptiveRateLimiter();
@@ -460,6 +518,8 @@ export async function fetchWithRetries<R>(
     // dropped connection, 5xx): the final error must not claim "nothing applied".
     let maybeApplied = false;
     const fail = <E>(err: E): E => (maybeApplied && !options.idempotent ? markOutcomeUnknown(err) : err);
+    // A charged push: no retries once the Actor is shutting down (see shutdownTiming).
+    const interruptible = shutdownInterruptible.getStore() === true;
 
     /** Sleeps before the next attempt; false once the retry window is used up. */
     const backoff = async (why: string, retryAfter: string | null): Promise<boolean> => {
@@ -467,8 +527,17 @@ export async function fetchWithRetries<R>(
         // the next try would land past the window.
         const waitMs = serverRetryDelayMs(attempt, retryAfter);
         if (Date.now() + waitMs > deadline) return false;
+        if (interruptible && shutdownState.signalled) {
+            console.warn(`[Scrapely] ${label} ${why}; not retried: the Actor is shutting down`);
+            return false;
+        }
         attempt++;
         console.warn(`[Scrapely] ${label} ${why}; retry ${attempt} in ${Math.round(waitMs)}ms`);
+        if (interruptible) {
+            if (await sleepUnlessShutdown(waitMs)) return true;
+            console.warn(`[Scrapely] ${label}: retry dropped, the Actor is shutting down`);
+            return false;
+        }
         await sleep(waitMs);
         return true;
     };
@@ -478,6 +547,14 @@ export async function fetchWithRetries<R>(
         if (options.adaptiveTimeout) timeoutMs = attemptTimeoutMs(attempt, safeToResend());
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        // A charged push in flight when shutdown is signalled gets a short grace, then is given up.
+        let shutdownAborted = false;
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        const offShutdown = interruptible
+            ? onShutdown(() => {
+                graceTimer = setTimeout(() => { shutdownAborted = true; controller.abort(); }, shutdownTiming.pushGraceMs);
+            })
+            : undefined;
         try {
             const response = await fetch(url, { method: init.method, headers, body: init.body, signal: controller.signal });
             sharedRateLimiter.updateFromHeaders(response.headers);
@@ -533,6 +610,8 @@ export async function fetchWithRetries<R>(
             if (inProgress) maybeApplied = true;
             throw fail(apiError);
         } catch (err) {
+            // Given up for the shutdown: the request may have reached the API.
+            if (shutdownAborted) throw markOutcomeUnknown(new ShutdownInterruptedError());
             // HTTP errors (already decided above) are final.
             if (isApiStorageClientError(err)) throw err;
             if ((err as any)?.isTimeout) throw err;
@@ -555,6 +634,8 @@ export async function fetchWithRetries<R>(
             throw fail(err);
         } finally {
             clearTimeout(timeoutId);
+            clearTimeout(graceTimer);
+            offShutdown?.();
         }
     }
 }

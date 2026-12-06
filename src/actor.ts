@@ -24,7 +24,7 @@ import { Configuration, type ConfigurationOptions } from './configuration.js';
 import { withProxyKeyAliases } from './proxy-input-aliases.js';
 import type { StorageClient } from '@crawlee/types';
 import { setApiStorage, disconnectStorage, getApiStorageFactory } from './storage/patch-storage.js';
-import { ApiStorageClientFactory, fetchWithRetries, type ApiStorageConfig } from './storage/api-storage-client.js';
+import { ApiStorageClientFactory, fetchWithRetries, resetShutdown, signalShutdown, type ApiStorageConfig } from './storage/api-storage-client.js';
 import type { StorageManagerOptions } from '@crawlee/core';
 import { connectEvents, disconnectEvents } from './events/events-client.js';
 import { ScrapelyEventManager } from './events/scrapely-event-manager.js';
@@ -561,6 +561,7 @@ export class Actor {
         if (this.initialized) return;
         cachedInput = undefined; // a fresh init reads this run's input again
         Actor._failure = undefined; // a new lifecycle starts unfailed
+        resetShutdown(); // a stop signal of an earlier lifecycle does not cut this one's pushes
         // NOTE: `initialized` is set at the END of init — a failed platform init
         // must stay retryable instead of leaving a half-initialized Actor.
         Actor.installFatalChargeHandlers();
@@ -679,6 +680,9 @@ export class Actor {
 
             // Flush pending PPE intents before hard exit so uncertain charges can still settle.
             const gracefulSignalExit = (signal: string) => {
+                // First: a charged push still retrying gives up, so its charge is
+                // voided before the hard exit (storage/api-storage-client.ts).
+                signalShutdown();
                 const doExit = () => {
                     process.exit(0);
                 };

@@ -10,7 +10,7 @@ import type { ActorRunPricingInfo } from 'scrapely-client';
 
 import type { Configuration } from './configuration.js';
 import { getResumeDedupe, type ResumeDedupeClient } from './resume-dedupe.js';
-import { apiRetryWindowMs, isConnectFailure, serverRetryDelayMs } from './storage/api-storage-client.js';
+import { apiRetryWindowMs, isConnectFailure, serverRetryDelayMs, shutdownInterruptible } from './storage/api-storage-client.js';
 
 /** Client safe-replay window; server TTL is longer (35d). */
 export const CHARGE_IDEMPOTENCY_SAFE_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -2136,9 +2136,11 @@ async function pushDataAndChargeOnce<T>({
             }
             const toPersist = limitedItems.slice(0, acceptedForItems);
             try {
-                await chargeGatedPush.run(true, () =>
+                // Charged first: on a stop signal this push stops retrying, so the
+                // catch below voids its charge instead of it standing for unstored rows.
+                await chargeGatedPush.run(true, () => shutdownInterruptible.run(true, () =>
                     pushFn(Array.isArray(items) ? toPersist : (toPersist[0] as T | T[])),
-                );
+                ));
             } catch (pushErr) {
                 // Storage failed after the charge was accepted: a result is billed
                 // only if it was saved, so void this operation's platform charges
@@ -2238,6 +2240,8 @@ async function pushDataWithChargesOnce<T>({
     const rowsIn = Array.isArray(items) ? items : [items];
     const single = !Array.isArray(items);
     const store = (rows: T[]) => chargeGatedPush.run(true, () => pushFn(single ? (rows[0] as T) : rows));
+    /** A push whose rows were charged first: on a stop signal it stops retrying (and its charges are voided). */
+    const storeCharged = (rows: T[]) => shutdownInterruptible.run(true, () => store(rows));
     if (rowsIn.length === 0) return { eventChargeLimitReached: false, chargedCount: 0, chargeableWithinLimit: {} };
 
     return chargingManager._withOperationLock(async () => {
@@ -2349,7 +2353,7 @@ async function pushDataWithChargesOnce<T>({
             if (isDefaultDataset) chargingManager._noteRefusedDefaultDatasetItems(rowsIn.length - kept.length);
         }
         try {
-            await store(kept);
+            await storeCharged(kept);
         } catch (pushErr) {
             console.error(`[Scrapely] Dataset push failed after charges accepted (rows=${kept.length}): ${(pushErr as Error).message}; voiding the charges`);
             // Voided also when the outcome is unknown (timeout, reset after sending,

@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.52] - 2026-12-05
+
+- **A charged dataset push cut off by a stop signal no longer leaves its charge standing.** When the platform ends a run (a forced worker update after its drain limit), the container gets `SIGTERM` and the SDK exits within a few seconds. A push whose rows had been charged but that was still waiting out a `429` retry (`Retry-After` up to 60 s) never landed, and its charge was billed for rows that were not stored. On a stop signal such a push now stops retrying (an attempt in flight gets 2 seconds), fails, and its charge is voided as for any failed push. The platform settles a run it ends this way only after the container stopped, so the void is accepted. Pushes that were not charged keep their retries.
+- Released from main: also contains 1.2.50; 1.2.51 (staging only) is not part of it.
+
 ## [1.2.50] - 2026-12-05
 
 - **A dataset push or record write refused with `503 schema-validation-busy` is sent again.** The API answers it when every schema-validation slot of the account is in use (many parallel runs writing to datasets or stores with a schema), with `Retry-After: 1`, before it reads the push's `Idempotency-Key` or stores anything. The SDK re-sent it only while it presumed the API de-duplicates keyed pushes, so after a keyed push had been stored without the `X-Scrapely-Idempotency` header (and for writes without a key) the error was thrown to the Actor and the run could fail. Such a `503` is now retried like the rate limiter's own `503`: exponential backoff with jitter, never sooner than `Retry-After`, within the same retry window (5 minutes, `SCRAPELY_API_RETRY_WINDOW_SECS`). It is recognised by its error type, not its message. A push that still fails after the window certainly stored nothing, so its charge is voided as before.
